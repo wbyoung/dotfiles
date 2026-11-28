@@ -66,6 +66,7 @@ install-all() {
   want-to-install "vscode config" && install-vscode-config
   want-to-install "k8s config" && install-k8s-config
   want-to-install "claude config" && install-claude-config
+  want-to-install "opencode config" && install-opencode-config
   want-to-install "tmux config" && install-tmux-config
   want-to-install "miscellaneous config" && install-miscellaneous-config
   is-fedora-linux && want-to-install "fedora settings" "and apps" && run-fedora-setup
@@ -167,6 +168,17 @@ install-claude-config() {
   read -ra extras <<< "${CONFIG["extras"]}"
   for name in "${extras[@]}"; do
     install-dotfiles ".claude/" "../.dotfiles-${name}/claude/*"
+  done
+}
+
+install-opencode-config() {
+  log-info "[opencode]"
+  install-dotfiles ".config/opencode/" "opencode/*"
+
+  # extras may define opencode config(s)
+  read -ra extras <<< "${CONFIG["extras"]}"
+  for name in "${extras[@]}"; do
+    install-dotfiles ".config/opencode/" "../.dotfiles-${name}/opencode/*"
   done
 }
 
@@ -472,6 +484,10 @@ parse-options() {
         CONFIG["claude-config"]=$(parse-flag "${1}")
         shift
         ;;
+      --?(no)opencode-config)
+        CONFIG["opencode-config"]=$(parse-flag "${1}")
+        shift
+        ;;
       --?(no)tmux-config)
         CONFIG["tmux-config"]=$(parse-flag "${1}")
         shift
@@ -524,6 +540,7 @@ Options:
 	--[no-]alpine-settings
 	--[no-]k8s-config
 	--[no-]claude-config
+	--[no-]opencode-config
 	--[no-]git-config-gpgssh
 	--[no-]git-config-sshcmd
 	--[no-]git-config

@@ -33,3 +33,6 @@ unset DOTFILES DOTFILES_EXTRAS DOTFILES_DIRS
 if [[ -a ~/.zshrc.local ]]; then
   source ~/.zshrc.local
 fi
+
+# opencode
+export PATH=/home/wbyoung/.opencode/bin:$PATH

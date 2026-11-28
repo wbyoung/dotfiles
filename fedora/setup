@@ -47,6 +47,8 @@ install-packages() {
     && run-cmd install-gh
   is-config-set "claude-config" \
     && run-cmd install-claude-sandbox-config
+  is-config-set "opencode-config" \
+    && run-cmd install-opencode-with-ollama
 }
 
 write-gnome-settings() {
@@ -289,6 +291,17 @@ install-gh() {
 
 install-claude-sandbox-config() {
   sudo "${HOME}/.dotfiles/claude/managed/install"
+}
+
+install-opencode-with-ollama() {
+  curl -fsSL https://opencode.ai/install | bash
+  curl -fsSL https://ollama.com/install.sh | sh
+  sudo systemctl edit --stdin --drop-in=context-length.conf ollama <<'EOF'
+[Service]
+Environment="OLLAMA_CONTEXT_LENGTH=65536"
+EOF
+  sudo systemctl restart ollama
+  ollama pull qwen3-coder:30b
 }
 
 if [ "${BASH_SOURCE[0]}" == "${0}" ]; then

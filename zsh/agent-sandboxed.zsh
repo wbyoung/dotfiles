@@ -1,16 +1,19 @@
-# claude-sandboxed: run Claude Code (or any command) in a bubblewrap sandbox.
+# agent-sandboxed: run an AI coding agent (or any command) in a bubblewrap sandbox.
 #
-#   claude-sandboxed [options] [dir...] [-- command [args...]]
+#   agent-sandboxed <agent> [options] [dir...] [-- command [args...]]
+#   agent-sandboxed claude ...     # also: claude-sandboxed ...
+#   agent-sandboxed opencode ...   # also: opencode-sandboxed ...
 #
-# Directories are bound read-write (default: the current directory). The
-# command defaults to `claude`, which also gets the sandbox-only settings.
+# <agent> is claude or opencode. Directories are bound read-write (default:
+# the current directory; relative paths are resolved against $PWD). The
+# command defaults to the agent, which also gets its sandbox-only settings.
 #
 # Options:
 #   --ro DIR          also bind DIR read-only (repeatable)
 #   --chdir DIR       start in DIR (default: the first directory)
-#   --podman=DIR      share a dedicated user's podman socket from DIR
-#                     (default: /run/agent-podman; see setup-agent-podman)
-#   --no-podman       don't share a podman socket
+#   --podman=DIR      share a dedicated user's podman socket from DIR (see
+#                     setup-agent-podman). no podman socket is shared unless
+#                     this is given
 #   --no-kube         don't bind ~/.kube/config (bound read-only by default
 #                     when it exists; only safe when the cluster runs as that
 #                     dedicated user)
@@ -26,28 +29,76 @@
 #                     the kubeconfig's API server port & these
 #   --host-net        share the host's network namespace instead
 #
-# Environment:
-#   CLAUDE_SANDBOXED_SETTINGS   settings passed to claude with --settings
-#                               (default: ~/.dotfiles/claude/sandbox-settings.json)
-#   CLAUDE_SANDBOXED_GH_CONFIG  the sandbox's own gh login
-#                               (default: ~/.config/gh-claude)
+# Environment (per agent):
+#   CLAUDE_SANDBOXED_SETTINGS / OPENCODE_SANDBOXED_SETTINGS
+#                               sandbox-only settings (claude: --settings,
+#                               opencode: OPENCODE_CONFIG)
+#                               (default: ~/.dotfiles/<agent>/sandbox-settings.json)
+#   CLAUDE_SANDBOXED_GH_CONFIG / OPENCODE_SANDBOXED_GH_CONFIG
+#                               the sandbox's own gh login
+#                               (default: ~/.config/gh-<agent>)
 #
-# Sandboxed sessions get CLAUDE_BWRAP_SANDBOX=1 so hooks can tell them apart.
+# Sandboxed sessions get <AGENT>_BWRAP_SANDBOX=1 so hooks can tell them apart.
 #
-# Wrap it for a project in ~/.zshrc.local, i.e.:
+# Project wrappers can call this directly (from ~/.zshrc.local), i.e.:
 #
-#   claude-myproject() { claude-sandboxed ~/src/myproject -- "$@"; }
+#   myproject() { agent-sandboxed claude ~/src/myproject -- "$@"; }
 #
-# A command starting with an option is passed to claude, so
-# `claude-myproject --resume` runs `claude --resume`.
+# A command starting with an option is passed to the agent, so
+# `myproject --resume` runs `claude --resume`.
 
-claude-sandboxed() {
+agent-sandboxed() {
+  local agent="${1:?agent-sandboxed needs an agent: claude or opencode}"
+  shift
+  local label="$agent-sandboxed"
   local runtime_dir="/run/user/$(id -u)"
-  local settings="${CLAUDE_SANDBOXED_SETTINGS:-$HOME/.dotfiles/claude/sandbox-settings.json}"
-  local gh_config="${CLAUDE_SANDBOXED_GH_CONFIG:-$HOME/.config/gh-claude}"
-  local podman_dir=/run/agent-podman kube="$HOME/.kube/config"
-  local chdir="" init="" signkey="" isolate_net=1 dir tmp rc
-  local -a rw_dirs=() ro_dirs=() args=() host_ports=() runner=() env_vars=()
+  local settings gh_config managed_dir agent_bin marker
+  local podman_dir="" kube="$HOME/.kube/config"
+  local chdir="" init="" signkey="" isolate_net=1 dir tmp rc prune=0 live target
+  local -i i
+  local -a config_rw=() config_ro=() config_files=() config_links_live=() \
+    config_links_target=() rw_dirs=() ro_dirs=() args=() host_ports=() runner=() env_vars=()
+
+  case "$agent" in
+    claude)
+      settings="${CLAUDE_SANDBOXED_SETTINGS:-$HOME/.dotfiles/claude/sandbox-settings.json}"
+      gh_config="${CLAUDE_SANDBOXED_GH_CONFIG:-$HOME/.config/gh-claude}"
+      managed_dir=/etc/claude-code
+      agent_bin="$HOME/.local/bin/claude"
+      config_rw=("$HOME/.claude")
+      config_files=("$HOME/.claude.json")
+      config_links_live=("$HOME/.claude/settings.json")
+      config_links_target=("$HOME/.dotfiles/claude/settings.json")
+      marker=CLAUDE_BWRAP_SANDBOX
+      prune=1
+      ;;
+    opencode)
+      settings="${OPENCODE_SANDBOXED_SETTINGS:-$HOME/.dotfiles/opencode/sandbox-settings.json}"
+      gh_config="${OPENCODE_SANDBOXED_GH_CONFIG:-$HOME/.config/gh-opencode}"
+      managed_dir=/etc/opencode
+      agent_bin="$HOME/.opencode/bin/opencode"
+      config_ro=("$HOME/.config/opencode")
+      config_rw=(
+        "$HOME/.cache/opencode"
+        "$HOME/.local/share/opencode" "$HOME/.local/state/opencode"
+      )
+      config_links_live=(
+        "$HOME/.config/opencode/opencode.json"
+        "$HOME/.config/opencode/opencode.jsonc"
+      )
+      config_links_target=(
+        "$HOME/.dotfiles/opencode/opencode.json"
+        "$HOME/.dotfiles/opencode/opencode.jsonc"
+      )
+      # local Ollama, which opencode.json points at
+      host_ports+=(11434)
+      marker=OPENCODE_BWRAP_SANDBOX
+      ;;
+    *)
+      echo "agent-sandboxed: unknown agent: $agent (expected claude or opencode)" >&2
+      return 2
+      ;;
+  esac
 
   # --- options ------------------------------------------------------------
 
@@ -58,7 +109,6 @@ claude-sandboxed() {
       --chdir) chdir="${2:?--chdir needs a directory}"; shift 2 ;;
       --chdir=*) chdir="${1#*=}"; shift ;;
       --podman=*) podman_dir="${1#*=}"; shift ;;
-      --no-podman) podman_dir=""; shift ;;
       --no-kube) kube=""; shift ;;
       --init) init="${2?--init needs a script}"; shift 2 ;;
       --init=*) init="${1#*=}"; shift ;;
@@ -69,38 +119,49 @@ claude-sandboxed() {
       --env) env_vars+=("${2:?--env needs a variable}"); shift 2 ;;
       --env=*) env_vars+=("${1#*=}"); shift ;;
       --) shift; break ;;
-      -*) echo "claude-sandboxed: unknown option: $1" >&2; return 2 ;;
+      -*) echo "$label: unknown option: $1" >&2; return 2 ;;
       *) rw_dirs+=("$1"); shift ;;
     esac
   done
   (( ${#rw_dirs} )) || rw_dirs=("$PWD")
+  # bwrap needs absolute paths for binds & --chdir, so resolve relative args
+  rw_dirs=("${rw_dirs[@]:a}")
+  ro_dirs=("${ro_dirs[@]:a}")
   chdir="${chdir:-${rw_dirs[1]}}"
+  chdir="${chdir:a}"
+  settings="${settings:a}"
+  gh_config="${gh_config:a}"
+  [[ -n "$podman_dir" ]] && podman_dir="${podman_dir:a}"
   if (( ! $# )) || [[ "$1" == -* ]]; then
-    set -- claude "$@"
+    set -- "$agent" "$@"
   fi
 
   # --- host prerequisites ---------------------------------------------------
 
   for dir in "${rw_dirs[@]}" "${ro_dirs[@]}"; do
     if [[ ! -d "$dir" ]]; then
-      echo "claude-sandboxed: not a directory: $dir" >&2
+      echo "$label: not a directory: $dir" >&2
       return 1
     fi
   done
 
-  # ~/.claude is writable inside the sandbox, so a session could replace the
-  # settings symlink into your dotfiles & change what unsandboxed sessions allow
-  if [[ -e "$HOME/.dotfiles/claude/settings.json" &&
-    "$(readlink "$HOME/.claude/settings.json")" != *".dotfiles/claude/settings.json" ]]; then
-    echo "claude-sandboxed: ~/.claude/settings.json no longer links to your dotfiles; check it first" >&2
-    return 1
-  fi
+  # the agent's config is writable (or linked into your dotfiles), so a
+  # session could replace it & change what unsandboxed sessions load; refuse
+  # when a managed config no longer links to your dotfiles
+  for (( i = 1; i <= ${#config_links_live}; i++ )); do
+    live="${config_links_live[i]}"
+    target="${config_links_target[i]}"
+    if [[ -e "$target" && "$(readlink -f "$live")" != "$(readlink -f "$target")" ]]; then
+      echo "$label: $live no longer links to $target; check it first" >&2
+      return 1
+    fi
+  done
 
   # the sandbox gets its own gh login, stored as a plain token in hosts.yml
   # since it can't reach your keyring
   if [[ ! -s "$gh_config/hosts.yml" ]]; then
     cat >&2 <<EOF
-claude-sandboxed: no gh login for the sandbox at $gh_config
+$label: no gh login for the sandbox at $gh_config
 
 create one (this doesn't touch your own gh login):
 
@@ -127,19 +188,19 @@ EOF
     gpg-connect-agent --keyboxd /bye >/dev/null 2>&1
     # cache the passphrase now (prompts once on the host if not already cached)
     if ! echo | gpg --batch --pinentry-mode ask -u "$signkey" --clearsign >/dev/null; then
-      echo "claude-sandboxed: gpg unlock failed for $signkey" >&2
+      echo "$label: gpg unlock failed for $signkey" >&2
       return 1
     fi
   fi
 
   # bwrap refuses to start when a bind source is missing; say why instead
   if [[ -n "$podman_dir" && ! -S "$podman_dir/podman.sock" ]]; then
-    echo "claude-sandboxed: no podman socket at $podman_dir; run setup-agent-podman" >&2
+    echo "$label: no podman socket at $podman_dir; run setup-agent-podman" >&2
     return 1
   fi
 
   if [[ -n "$isolate_net" ]] && ! command -v pasta >/dev/null; then
-    echo "claude-sandboxed: needs pasta (dnf install passt), or use --host-net" >&2
+    echo "$label: needs pasta (dnf install passt), or use --host-net" >&2
     return 1
   fi
 
@@ -213,21 +274,29 @@ EOF
     # openssl config; node won't start without it
     --ro-bind /etc/crypto-policies /etc/crypto-policies
   )
-  # claude code managed settings (i.e. deny rules), so they apply here too
-  if [[ -d /etc/claude-code ]]; then
-    args+=(--ro-bind /etc/claude-code /etc/claude-code)
+  # agent managed settings (i.e. deny rules), so they apply here too
+  if [[ -d "$managed_dir" ]]; then
+    args+=(--ro-bind "$managed_dir" "$managed_dir")
   fi
 
-  # --- claude & tool config ---------------------------------------------------
+  # --- agent & tool config ----------------------------------------------------
 
-  args+=(
-    --ro-bind "$HOME/.local/bin/claude" "$HOME/.local/bin/claude"
-    --bind "$HOME/.claude" "$HOME/.claude"
-    --bind "$HOME/.claude.json" "$HOME/.claude.json"
-    # a sandbox-only gh login, not your own
-    --bind "$gh_config" "$HOME/.config/gh"
-  )
-  for dir in .dotfiles/claude .gitconfig .gitignore_global; do
+  args+=(--ro-bind "$agent_bin" "$agent_bin")
+  for dir in "${config_rw[@]}"; do
+    mkdir -p "$dir" || return 1
+    args+=(--bind "$dir" "$dir")
+  done
+  # read-only so a session can't drop a plugin that later runs in your
+  # unsandboxed opencode
+  for dir in "${config_ro[@]}"; do
+    [[ -d "$dir" ]] && args+=(--ro-bind "$dir" "$dir")
+  done
+  for dir in "${config_files[@]}"; do
+    [[ -e "$dir" ]] && args+=(--bind "$dir" "$dir")
+  done
+  # a sandbox-only gh login, not your own
+  args+=(--bind "$gh_config" "$HOME/.config/gh")
+  for dir in ".dotfiles/$agent" .gitconfig .gitignore_global; do
     [[ -e "$HOME/$dir" ]] && args+=(--ro-bind "$HOME/$dir" "$HOME/$dir")
   done
 
@@ -303,7 +372,7 @@ EOF
   args+=(
     --setenv XDG_RUNTIME_DIR "$runtime_dir"
     # marks sandboxed sessions, i.e. for an outside-the-sandbox hook
-    --setenv CLAUDE_BWRAP_SANDBOX 1
+    --setenv "$marker" 1
   )
 
   # git talks to github over https with the sandbox's gh token (fetch only,
@@ -315,7 +384,6 @@ EOF
     url.https://github.com/.insteadOf git@github.com:
     url.https://github.com/.insteadOf ssh://git@github.com/
   )
-  local -i i
   args+=(--setenv GIT_CONFIG_COUNT $(( ${#git_config} / 2 )))
   for (( i = 1; i <= ${#git_config}; i += 2 )); do
     args+=(
@@ -326,10 +394,13 @@ EOF
 
   # --- run ------------------------------------------------------------------------
 
-  # claude gets the sandbox-only permissions (i.e. gh with the limited token)
-  if [[ "$1" == claude && -f "$settings" ]]; then
+  # the agent gets its sandbox-only permissions (i.e. gh with the limited token)
+  if [[ "$1" == "$agent" && -f "$settings" ]]; then
     args+=(--ro-bind "$settings" "$settings")
-    set -- claude --settings "$settings" "${@:2}"
+    case "$agent" in
+      claude) set -- "$agent" --settings "$settings" "${@:2}" ;;
+      opencode) args+=(--setenv OPENCODE_CONFIG "$settings") ;;
+    esac
   fi
 
   # an absolute path: pasta runs confined (pasta_t) & would otherwise search
@@ -338,7 +409,7 @@ EOF
     /bin/sh -c "${init}"$'\nexec "$@"' sh "$@"
   rc=$?
   rm -rf "$tmp"
-  _claude_sandboxed_prune_spares "$settings"
+  (( prune )) && _claude_sandboxed_prune_spares "$settings"
   return $rc
 }
 
@@ -361,3 +432,6 @@ _claude_sandboxed_prune_spares() {
   done
   return 0
 }
+
+claude-sandboxed() { agent-sandboxed claude "$@"; }
+opencode-sandboxed() { agent-sandboxed opencode "$@"; }
