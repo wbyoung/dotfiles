@@ -23,6 +23,24 @@ The install failed due to conflicts with existing software. This likely wasn't c
 
 It's also possible that things started working better on Fedora 43, but just needed to be reset.
 
+## Screen Flashes
+
+Occasional single-frame bright flashes on the built-in screen (plugged in or not) were caused by the display's Panel Replay power saving (PSR & ABM were already off; `DMUB notification skipped … NO_DATA` in `journalctl -k` suggested the same source of the flashes). Disabling on BIOS 1.08 resolved the issue:
+
+```sh
+sudo grubby --update-kernel=ALL --args="amdgpu.dcdebugmask=0x400"
+# verify after reboot: replay_state should be 0
+sudo cat /sys/kernel/debug/dri/1/eDP-1/replay_state
+```
+
+Cost: roughly 0.3–0.5 W more at idle, i.e. ~5% less battery life on light use (about 20–30 minutes over a full day); nothing noticeable when plugged in.
+
+When a newer BIOS (`fwupdmgr refresh && fwupdmgr get-updates`, or the manufacturer's support site) or Fedora kernel/`linux-firmware` arrives, try re-enabling it & watch for flashes:
+
+```sh
+sudo grubby --update-kernel=ALL --remove-args="amdgpu.dcdebugmask=0x400"
+```
+
 ## Flatpak
 
 As of Fedora 42, I experienced a few issues with some tools that needed more permissions than were extended via a `flatpak` install.
