@@ -16,3 +16,7 @@ else
   export EDITOR="vim"
   export GIT_EDITOR="vim"
 fi
+
+if [ -x "$(command -v vivaldi)" ]; then
+  export BROWSER="sh -c 'exec vivaldi \"\$1\" >/dev/null 2>&1' sh"
+fi
