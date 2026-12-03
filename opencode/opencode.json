@@ -4,6 +4,11 @@
   "autoupdate": true,
   "permission": {
     "bash": {
+      "npm install *": "ask",
+      "npm i *": "ask",
+      "pnpm add *": "ask",
+      "npx *pnpm* add *": "ask",
+      "yarn add *": "ask",
       "gh": "ask",
       "gh *": "ask",
       "gcloud": "ask",
