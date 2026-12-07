@@ -44,7 +44,7 @@ pollen-update() {
 -pollen-source() {
   local paths
 
-  if (( ! ${fpath[(I)${_pollen[sources]}]} )); then
+  if [[ -d ${_pollen[sources]} ]] && (( ! ${fpath[(I)${_pollen[sources]}]} )); then
       fpath=(${_pollen[sources]} $fpath)
   fi
 
