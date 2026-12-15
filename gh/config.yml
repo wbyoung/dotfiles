@@ -90,3 +90,17 @@ aliases:
     if [ -n "$merged" ]; then
       git branch -D $merged;
     fi
+
+  open-tasks: |-
+    !set -e
+
+    gh pr list \
+      --state merged \
+      --limit 1000 \
+      --json number,title,mergedAt,url,body \
+      --jq '.[]
+        | ([.body // "" | scan("(?m)^\\s*[-*] \\[ \\]")] | length) as $n
+        | select($n > 0)
+        | "\(.mergedAt // "open"
+        | .[:10])  \($n) open  \(.title)\n            \(.url)"' \
+      "$@"
