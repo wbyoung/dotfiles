@@ -6,8 +6,54 @@ aliases:
   pr-text: |
     !set -e
 
+    # PR.md may end with a ```json metadata block, e.g. {"labels": [...]}.
+    # it's left out of the body; `--metadata` prints it (or {}) instead.
+    declare mode=text
+    case "${1-}" in
+      --metadata) mode=metadata ;;
+      "") ;;
+      *) echo "usage: gh pr-text [--metadata]" >&2; exit 2 ;;
+    esac
+
+    declare -r split_metadata='
+      { line[NR] = $0 }
+      END {
+        e = NR
+        while (e > 0 && line[e] ~ /^[[:space:]]*$/) e--
+        s = 0
+        if (e > 0 && line[e] ~ /^```[[:space:]]*$/) {
+          for (i = e - 1; i > 0; i--) {
+            if (line[i] ~ /^```json[[:space:]]+metadata[[:space:]]*$/) { s = i; break }
+            if (line[i] ~ /^```/) break
+          }
+        }
+        if (mode == "metadata") {
+          if (s) for (i = s + 1; i < e; i++) print line[i]
+          exit
+        }
+        if (s) {
+          e = s - 1
+          while (e > 0 && line[e] ~ /^[[:space:]]*$/) e--
+        } else e = NR
+        for (i = 1; i <= e; i++) print line[i]
+      }
+    '
+
     declare root title body
     root="$(git rev-parse --show-toplevel)"
+
+    if [ "$mode" = metadata ]; then
+      { [ -f "$root/PR.md" ] &&
+        awk -v mode=metadata "$split_metadata" "$root/PR.md"; } |
+        jq -cs '
+          if length == 0 then {} elif length == 1 then .[0]
+          else error("PR.md has more than one metadata value") end
+          | if type == "object"
+              and ((.labels // []) | type == "array" and all(type == "string"))
+            then . else error("PR.md metadata must be an object whose labels are strings") end
+        '
+      exit
+    fi
 
     declare prettier="./node_modules/.bin/prettier"
 
@@ -21,7 +67,7 @@ aliases:
 
     if [ -f "$root/PR.md" ]; then
       title="$(head -n 1 "$root/PR.md" | sed -E 's/^#+[[:space:]]*//')"
-      body="$(tail -n +2 "$root/PR.md")"
+      body="$(tail -n +2 "$root/PR.md" | awk "$split_metadata")"
     else
       title="$(git show -s --format=%s HEAD)"
       body="$(git show -s --format=%b HEAD)"
@@ -36,6 +82,27 @@ aliases:
   cpr: |
     !set -e
 
+    usage() {
+      cat <<'USAGE'
+    usage: gh cpr [-w|--web] [-h|--help]
+
+    Push the branch & create its PR from PR.md (or the commit), applying the
+    labels in PR.md's metadata. Prints the PR's URL.
+
+      -w, --web   open the PR in the browser when done
+      -h, --help  show this help
+    USAGE
+    }
+
+    declare web=
+    for arg in "$@"; do
+      case "$arg" in
+        -w|--web) web=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
+
     if [ "$(gh pr view --json state -q .state 2>/dev/null)" = OPEN ]; then
       echo "an open PR already exists for this branch; use 'gh upr'" >&2
       exit 1
@@ -46,12 +113,39 @@ aliases:
     title="$(printf '%s\n' "$text" | head -n 1)"
     body="$(printf '%s\n' "$text" | tail -n +2)"
 
+    declare -a label_args=()
+    declare label
+    while IFS= read -r label; do
+      [ -n "$label" ] && label_args+=(--label "$label")
+    done <<< "$(gh pr-text --metadata | jq -r '.labels // [] | .[]')"
+
     git push -u origin HEAD
-    gh pr create --title "$title" --body "$body"
-    gh pr view --web
+    gh pr create --title "$title" --body "$body" "${label_args[@]}"
+    if [ -n "$web" ]; then gh pr view --web; fi
 
   upr: |
     !set -e
+
+    usage() {
+      cat <<'USAGE'
+    usage: gh upr [-w|--web] [-h|--help]
+
+    Update the branch's open PR title, description & labels from PR.md (or the
+    commit). Doesn't push.
+
+      -w, --web   open the PR in the browser when done
+      -h, --help  show this help
+    USAGE
+    }
+
+    declare web=
+    for arg in "$@"; do
+      case "$arg" in
+        -w|--web) web=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+      esac
+    done
 
     if [ "$(gh pr view --json state -q .state 2>/dev/null)" != OPEN ]; then
       echo "no open PR for this branch; use 'gh cpr'" >&2
@@ -63,16 +157,53 @@ aliases:
     title="$(printf '%s\n' "$text" | head -n 1)"
     body="$(printf '%s\n' "$text" | tail -n +2)"
 
-    gh pr edit --title "$title" --body "$body"
+    # add the metadata's labels & drop others in the same `prefix: ` group
+    # (i.e. a changed `audience: …`); without labels, leave them alone
+    declare want current label
+    declare -a label_args=()
+    want="$(gh pr-text --metadata | jq -c '.labels // []')"
+    current="$(gh pr view --json labels -q '[.labels[].name]')"
+    while IFS= read -r label; do
+      [ -n "$label" ] && label_args+=(--add-label "$label")
+    done <<< "$(jq -nr --argjson want "$want" --argjson current "$current" \
+      '$want[] | select(. as $l | $current | any(. == $l) | not)')"
+    while IFS= read -r label; do
+      [ -n "$label" ] && label_args+=(--remove-label "$label")
+    done <<< "$(jq -nr --argjson want "$want" --argjson current "$current" '
+      ($want | map(select(test(": ")) | sub(": .*$"; ""))) as $groups
+      | $current[]
+      | select(test(": "))
+      | select(. as $l | $want | any(. == $l) | not)
+      | select(sub(": .*$"; "") as $g | $groups | any(. == $g))
+    ')"
+
+    gh pr edit --title "$title" --body "$body" "${label_args[@]}"
+    if [ -n "$web" ]; then gh pr view --web; fi
 
   ppr: |
     !set -e
 
-    declare assume_yes=
+    usage() {
+      cat <<'USAGE'
+    usage: gh ppr [-y|--assumeyes] [-w|--web] [-h|--help]
+
+    Push the branch's unpushed commits one at a time, waiting for each to start
+    its workflows, so every commit gets its own CI run. Creates the PR from
+    PR.md (or the commit) after the first push if the branch has no open PR.
+
+      -y, --assumeyes  create the PR without asking
+      -w, --web        open the PR in the browser when done
+      -h, --help       show this help
+    USAGE
+    }
+
+    declare assume_yes= web=
     for arg in "$@"; do
       case "$arg" in
         -y|--assumeyes) assume_yes=1 ;;
-        *) echo "usage: gh ppr [-y|--assumeyes]" >&2; exit 2 ;;
+        -w|--web) web=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
       esac
     done
 
@@ -105,11 +236,13 @@ aliases:
     declare -ri total="${#commits[@]}"
     if [ "$total" -eq 0 ]; then
       echo "origin/$branch is already at HEAD"
+      if [ -n "$web" ]; then gh pr view "$branch" --web; fi
       exit 0
     fi
 
     declare -i n=0 deadline
-    declare sha label has_pr= text title body answer runs
+    declare sha label has_pr= text title body answer runs pr_label
+    declare -a label_args=()
     for sha in "${commits[@]}"; do
       n+=1
       label="[$n/$total] $(git log -1 --format='%h %s' "$sha")"
@@ -122,6 +255,9 @@ aliases:
           text="$(gh pr-text)"
           title="$(printf '%s\n' "$text" | head -n 1)"
           body="$(printf '%s\n' "$text" | tail -n +2)"
+          while IFS= read -r pr_label; do
+            [ -n "$pr_label" ] && label_args+=(--label "$pr_label")
+          done <<< "$(gh pr-text --metadata | jq -r '.labels // [] | .[]')"
 
           if [ -z "$assume_yes" ]; then
             printf 'create PR "%s"? [y/N] ' "$title"
@@ -137,7 +273,7 @@ aliases:
           fi
 
           gh pr create --head "$branch" --base "$base" \
-            --title "$title" --body "$body"
+            --title "$title" --body "$body" "${label_args[@]}"
         fi
         has_pr=1
       fi
@@ -160,7 +296,11 @@ aliases:
     done
 
     git branch --quiet --set-upstream-to="origin/$branch" 2>/dev/null || true
-    gh pr view "$branch" --json url -q .url
+    if [ -n "$web" ]; then
+      gh pr view "$branch" --web
+    else
+      gh pr view "$branch" --json url -q .url
+    fi
 
   next: |
     !set -e
