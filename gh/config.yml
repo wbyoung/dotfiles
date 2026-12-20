@@ -64,7 +64,103 @@ aliases:
     body="$(printf '%s\n' "$text" | tail -n +2)"
 
     gh pr edit --title "$title" --body "$body"
-    gh pr view --web
+
+  ppr: |
+    !set -e
+
+    declare assume_yes=
+    for arg in "$@"; do
+      case "$arg" in
+        -y|--assumeyes) assume_yes=1 ;;
+        *) echo "usage: gh ppr [-y|--assumeyes]" >&2; exit 2 ;;
+      esac
+    done
+
+    declare branch base remote start
+    branch="$(git symbolic-ref --quiet --short HEAD)" || {
+      echo "not on a branch" >&2
+      exit 1
+    }
+    base="$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name)"
+    if [ "$branch" = "$base" ]; then
+      echo "on $base; switch to a feature branch first" >&2
+      exit 1
+    fi
+
+    git fetch --quiet origin "$base"
+    remote="$(git ls-remote --heads origin "refs/heads/$branch" | cut -f 1)"
+
+    if [ -z "$remote" ]; then
+      start="$(git merge-base "origin/$base" HEAD)"
+    elif git merge-base --is-ancestor "$remote" HEAD 2>/dev/null; then
+      start="$remote"
+    else
+      echo "origin/$branch (${remote:0:7}) isn't an ancestor of HEAD;" \
+        "pushing would need --force" >&2
+      exit 1
+    fi
+
+    declare -a commits
+    commits=($(git rev-list --reverse --first-parent "$start..HEAD"))
+    declare -ri total="${#commits[@]}"
+    if [ "$total" -eq 0 ]; then
+      echo "origin/$branch is already at HEAD"
+      exit 0
+    fi
+
+    declare -i n=0 deadline
+    declare sha label has_pr= text title body answer runs
+    for sha in "${commits[@]}"; do
+      n+=1
+      label="[$n/$total] $(git log -1 --format='%h %s' "$sha")"
+      echo "$label"
+      git push --quiet origin "$sha:refs/heads/$branch"
+
+      if [ -z "$has_pr" ]; then
+        if [ "$(gh pr view "$branch" --json state -q .state 2>/dev/null)" \
+          != OPEN ]; then
+          text="$(gh pr-text)"
+          title="$(printf '%s\n' "$text" | head -n 1)"
+          body="$(printf '%s\n' "$text" | tail -n +2)"
+
+          if [ -z "$assume_yes" ]; then
+            printf 'create PR "%s"? [y/N] ' "$title"
+            read -r answer < /dev/tty
+            case "$answer" in
+              [yY]*) ;;
+              *)
+                echo "no PR; stopping with $((total - n)) commit(s)" \
+              "left to push" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          gh pr create --head "$branch" --base "$base" \
+            --title "$title" --body "$body"
+        fi
+        has_pr=1
+      fi
+
+      deadline=$((SECONDS + 30))
+      while :; do
+        runs="$(
+          gh run list --branch "$branch" --commit "$sha" --json workflowName \
+            --jq '[.[].workflowName] | unique | join(", ")'
+        )"
+        [ -n "$runs" ] && break
+        if [ "$SECONDS" -ge "$deadline" ]; then
+          echo "no workflow started within 30s for $label;" \
+            "stopping with $((total - n)) commit(s) left to push" >&2
+          exit 1
+        fi
+        sleep 3
+      done
+      echo "  started: $runs"
+    done
+
+    git branch --quiet --set-upstream-to="origin/$branch" 2>/dev/null || true
+    gh pr view "$branch" --json url -q .url
 
   next: |
     !set -e
