@@ -185,29 +185,33 @@ aliases:
 
     usage() {
       cat <<'USAGE'
-    usage: gh ppr [-y|--assumeyes] [-w|--web] [-h|--help]
+    usage: gh ppr [-y|--assumeyes] [-f|--force] [-w|--web] [-h|--help]
 
     Push the branch's unpushed commits one at a time, waiting for each to start
     its workflows, so every commit gets its own CI run. Creates the PR from
     PR.md (or the commit) after the first push if the branch has no open PR.
+    When origin's branch has diverged (i.e. after a rebase), the first commit
+    past the shared history is force-pushed (with a lease on origin's commit).
 
       -y, --assumeyes  create the PR without asking
+      -f, --force      force-push a diverged branch without asking
       -w, --web        open the PR in the browser when done
       -h, --help       show this help
     USAGE
     }
 
-    declare assume_yes= web=
+    declare assume_yes= force= web=
     for arg in "$@"; do
       case "$arg" in
         -y|--assumeyes) assume_yes=1 ;;
+        -f|--force) force=1 ;;
         -w|--web) web=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
       esac
     done
 
-    declare branch base remote start
+    declare branch base remote start fork merged diverged= answer
     branch="$(git symbolic-ref --quiet --short HEAD)" || {
       echo "not on a branch" >&2
       exit 1
@@ -221,18 +225,45 @@ aliases:
     git fetch --quiet origin "$base"
     remote="$(git ls-remote --heads origin "refs/heads/$branch" | cut -f 1)"
 
+    if [ -n "$remote" ]; then
+      git fetch --quiet origin "refs/heads/$branch"
+    fi
+
     if [ -z "$remote" ]; then
       start="$(git merge-base "origin/$base" HEAD)"
-    elif git merge-base --is-ancestor "$remote" HEAD 2>/dev/null; then
+    elif git merge-base --is-ancestor "$remote" HEAD; then
       start="$remote"
     else
-      echo "origin/$branch (${remote:0:7}) isn't an ancestor of HEAD;" \
-        "pushing would need --force" >&2
-      exit 1
+      # start after the shared history, or after $base when HEAD was rebased
+      # onto a newer $base, so $base's own commits aren't pushed one by one
+      diverged=1
+      fork="$(git merge-base "$remote" HEAD)"
+      merged="$(git merge-base "origin/$base" HEAD)"
+      if git merge-base --is-ancestor "$fork" "$merged"; then
+        start="$merged"
+      else
+        start="$fork"
+      fi
+
+      echo "origin/$branch (${remote:0:7}) has diverged from HEAD;" \
+        "replacing $(git rev-list --count "$start..$remote") commit(s):"
+      git log --format='  %h %s' "$start..$remote"
+      if [ -z "$force" ]; then
+        printf 'force-push origin/%s? [y/N] ' "$branch"
+        read -r answer < /dev/tty
+        case "$answer" in
+          [yY]*) ;;
+          *) echo "not pushed" >&2; exit 1 ;;
+        esac
+      fi
     fi
 
     declare -a commits
     commits=($(git rev-list --reverse --first-parent "$start..HEAD"))
+    if [ "${#commits[@]}" -eq 0 ] && [ -n "$diverged" ]; then
+      # nothing new, but origin has commits HEAD dropped; push HEAD itself
+      commits=("$(git rev-parse HEAD)")
+    fi
     declare -ri total="${#commits[@]}"
     if [ "$total" -eq 0 ]; then
       echo "origin/$branch is already at HEAD"
@@ -241,13 +272,19 @@ aliases:
     fi
 
     declare -i n=0 deadline
-    declare sha label has_pr= text title body answer runs pr_label
+    declare sha label has_pr= text title body runs pr_label
     declare -a label_args=()
     for sha in "${commits[@]}"; do
       n+=1
       label="[$n/$total] $(git log -1 --format='%h %s' "$sha")"
       echo "$label"
-      git push --quiet origin "$sha:refs/heads/$branch"
+      if [ -n "$diverged" ]; then
+        git push --quiet --force-with-lease="refs/heads/$branch:$remote" \
+          origin "$sha:refs/heads/$branch"
+        diverged=
+      else
+        git push --quiet origin "$sha:refs/heads/$branch"
+      fi
 
       if [ -z "$has_pr" ]; then
         if [ "$(gh pr view "$branch" --json state -q .state 2>/dev/null)" \
