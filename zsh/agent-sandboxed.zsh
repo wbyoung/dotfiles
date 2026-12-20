@@ -1,6 +1,8 @@
 # agent-sandboxed: run an AI coding agent (or any command) in a bubblewrap sandbox.
 #
 #   agent-sandboxed <agent> [options] [dir...] [-- command [args...]]
+#   agent-sandboxed <agent> --join[=PID] [-- command [args...]]
+#   agent-sandboxed <agent> --join --list
 #   agent-sandboxed claude ...     # also: claude-sandboxed ...
 #   agent-sandboxed opencode ...   # also: opencode-sandboxed ...
 #
@@ -28,6 +30,25 @@
 #                     sockets (i.e. X11) or services on its localhost, except
 #                     the kubeconfig's API server port & these
 #   --host-net        share the host's network namespace instead
+#
+# Joining (instead of the options above):
+#   --join            run the command in the agent's running sandbox (the only
+#                     one; with several, pick one by pid) instead of a new one.
+#                     it gets that sandbox's environment, binds & network, not
+#                     yours. the command defaults to the agent (for claude,
+#                     its agent view: attach to a running session there or
+#                     start one; pass any argument, i.e. -n NAME, to start a
+#                     session directly)
+#   --join=PID        join the sandbox with that pid (see --join --list)
+#   --join --list     list the agent's running sandboxes
+#
+# One claude sandbox at a time: claude's background sessions are run by a
+# daemon inside the sandbox that started it, which a second sandbox can't
+# reach, so its own daemon takes the sessions over in the shared ~/.claude
+# (marking them dead, rewriting the roster & starting 2nd copies). so while a
+# claude sandbox runs, claude-sandboxed joins it when given the same options
+# (i.e. the same project wrapper, from another terminal or over ssh), opening
+# agent view when no arguments are given, & refuses otherwise. --env values aren't compared, only names.
 #
 # Environment (per agent):
 #   CLAUDE_SANDBOXED_SETTINGS / OPENCODE_SANDBOXED_SETTINGS
@@ -100,6 +121,16 @@ agent-sandboxed() {
       ;;
   esac
 
+  case "$1" in
+    --join) shift; _agent_sandboxed_join "$marker" "$agent" "" "$@"; return ;;
+    --join=*)
+      local join_pid="${1#*=}"
+      shift
+      _agent_sandboxed_join "$marker" "$agent" "$join_pid" "$@"
+      return
+      ;;
+  esac
+
   # --- options ------------------------------------------------------------
 
   while (( $# )); do
@@ -134,6 +165,29 @@ agent-sandboxed() {
   [[ -n "$podman_dir" ]] && podman_dir="${podman_dir:a}"
   if (( ! $# )) || [[ "$1" == -* ]]; then
     set -- "$agent" "$@"
+  fi
+
+  # --- one claude sandbox at a time -----------------------------------------
+
+  # the options that make a sandbox (by name only for --env, so no values or
+  # tokens end up in it), to tell whether a running one can be joined
+  local lock="" fp="" lock_fd=""
+  if [[ "$agent" == claude ]]; then
+    lock="$runtime_dir/$agent-sandboxed.lock"
+    fp="$(print -rn -- "${(j:|:)${(@qq)rw_dirs}}" "${(j:|:)${(@qq)ro_dirs}}" \
+      "$chdir" "$init" "$podman_dir" "$kube" "$isolate_net" \
+      "${(j:,:)host_ports}" "${(j:,:)${env_vars[@]%%=*}}" | sha256sum)"
+    fp="${fp[1,16]}"
+    # one's running: join it or refuse now, before any setup. the lock is only
+    # taken below, right before starting, so no early return can leave it held
+    if [[ -n "$(_agent_sandboxed_sandboxes "$marker")" ]]; then
+      _agent_sandboxed_autojoin "$marker" "$agent" "$lock" "$fp" "$@"
+      [[ "${reply[1]}" == done ]] && return "${reply[2]}"
+      # it exited meanwhile; start one below
+      lock_fd="${reply[2]}"
+      exec {lock_fd}>&-
+      lock_fd=""
+    fi
   fi
 
   # --- host prerequisites ---------------------------------------------------
@@ -394,6 +448,19 @@ EOF
 
   # --- run ------------------------------------------------------------------------
 
+  # held (by this shell, which waits for the sandbox) for the sandbox's
+  # lifetime. a launch that raced this one & started first is joined (or
+  # refused) instead.
+  if [[ -n "$lock" ]]; then
+    _agent_sandboxed_autojoin "$marker" "$agent" "$lock" "$fp" "$@"
+    if [[ "${reply[1]}" == done ]]; then
+      rm -rf "$tmp"
+      return "${reply[2]}"
+    fi
+    lock_fd="${reply[2]}"
+    args+=(--setenv "${marker}_CONFIG" "$fp")
+  fi
+
   # the agent gets its sandbox-only permissions (i.e. gh with the limited token)
   if [[ "$1" == "$agent" && -f "$settings" ]]; then
     args+=(--ro-bind "$settings" "$settings")
@@ -410,7 +477,169 @@ EOF
   rc=$?
   rm -rf "$tmp"
   (( prune )) && _claude_sandboxed_prune_spares "$settings"
+  [[ -n "$lock_fd" ]] && exec {lock_fd}>&-
   return $rc
+}
+
+# --- joining a running sandbox ---------------------------------------------------
+
+# one line per running sandbox of an agent: <pid> <started> <cwd>. a sandbox is
+# a pid namespace (other than our own) with processes marked <marker>=1; <pid>
+# is its oldest marked process, the command agent-sandboxed started. bwrap's
+# own init is skipped: it has the environment bwrap was started with.
+_agent_sandboxed_sandboxes() {
+  emulate -L zsh
+  local marker="$1" self_ns="$(readlink /proc/self/ns/pid)" p ns
+  local -A oldest
+  for p in /proc/<->(Nn:t); do
+    ns="$(readlink /proc/$p/ns/pid 2>/dev/null)" || continue
+    [[ "$ns" == "$self_ns" || -n "${oldest[$ns]}" ]] && continue
+    { [[ "$(</proc/$p/comm)" == bwrap ]] } 2>/dev/null && continue
+    grep -qxz "$marker=1" /proc/$p/environ 2>/dev/null || continue
+    oldest[$ns]=$p # in ascending pid order (the n qualifier)
+  done
+  for p in ${(on)${(v)oldest}}; do
+    print -r -- "$p $(ps -o lstart= -p $p | tr -s ' ') $(readlink /proc/$p/cwd)"
+  done
+}
+
+# runs a command inside a running sandbox: nsenter into its namespaces, with its
+# environment (but this terminal's TERM) & working directory, & no-new-privs
+# like the rest of the sandbox. it ends with the sandbox (its pid namespace).
+# args: <marker> <agent> <pid or ""> [--list | [--] command...]
+_agent_sandboxed_join() {
+  emulate -L zsh
+  local marker="$1" agent="$2" pid="$3" label="$2-sandboxed"
+  local settings="" ns flag net user p
+  local -a sandboxes cmd env_vars target_args own=() hop=()
+  shift 3
+
+  if [[ "$1" == --list ]]; then
+    _agent_sandboxed_sandboxes "$marker"
+    return
+  fi
+  [[ "$1" == -- ]] && shift
+  cmd=("$@")
+  (( $#cmd )) || cmd=("$agent")
+  # a bare claude opens agent view, to attach to (or dispatch) a session in the
+  # sandbox rather than starting one; any argument starts a session as usual
+  [[ "$agent" == claude && "${cmd[*]}" == claude ]] && cmd=(claude agents)
+
+  if [[ -z "$pid" ]]; then
+    sandboxes=("${(@f)$(_agent_sandboxed_sandboxes "$marker")}")
+    sandboxes=(${sandboxes:#})
+    if (( $#sandboxes == 0 )); then
+      print -u2 "$label: no running sandbox to join"
+      return 1
+    elif (( $#sandboxes > 1 )); then
+      print -u2 "$label: several sandboxes are running; pick one with --join=PID:"
+      print -u2 -l -- "${sandboxes[@]}"
+      return 1
+    fi
+    pid="${sandboxes[1]%% *}"
+  fi
+  if ! grep -qxz "$marker=1" /proc/$pid/environ 2>/dev/null; then
+    print -u2 "$label: $pid isn't a sandboxed $agent process"
+    return 1
+  fi
+
+  env_vars=("${(@0)$(</proc/$pid/environ)}")
+  env_vars=(${env_vars:#(TERM|COLORTERM)=*} ${TERM:+TERM=$TERM} ${COLORTERM:+COLORTERM=$COLORTERM})
+
+  # claude gets the --settings the sandbox's claude was started with (opencode's
+  # OPENCODE_CONFIG comes with the environment)
+  if [[ "$agent" == claude && "${cmd[1]}" == claude ]]; then
+    target_args=("${(@0)$(</proc/$pid/cmdline)}")
+    p=${target_args[(i)--settings]}
+    (( p < $#target_args )) && settings="${target_args[p+1]}"
+    [[ -n "$settings" ]] && cmd=(claude --settings "$settings" "${cmd[@]:1}")
+  fi
+
+  # the namespaces the sandbox has of its own (it shares uts & ipc with the
+  # host, & the network with --host-net). joining one it shares fails: inside
+  # its user namespace there's no capability over the outer ones.
+  for ns flag in mnt --mount pid --pid uts --uts ipc --ipc; do
+    [[ "$(readlink /proc/$pid/ns/$ns)" != "$(readlink /proc/self/ns/$ns)" ]] && own+=($flag)
+  done
+
+  # the network namespace is pasta's, owned by pasta's user namespace (the
+  # parent of the sandbox's), so join those two first, from the closest
+  # ancestor in them (the outer bwrap)
+  net="$(readlink /proc/$pid/ns/net)"
+  user="$(readlink /proc/$pid/ns/user)"
+  p=$pid
+  if [[ "$net" != "$(readlink /proc/self/ns/net)" ]]; then
+    while p="$(awk '/^PPid:/ { print $2 }' /proc/$p/status 2>/dev/null)" && (( p > 1 )); do
+      if [[ "$(readlink /proc/$p/ns/net)" == "$net" && "$(readlink /proc/$p/ns/user)" != "$user" ]]; then
+        hop=(nsenter --target "$p" --user --net --preserve-credentials --)
+        break
+      fi
+    done
+    if (( ! $#hop )); then
+      print -u2 "$label: can't find the owner of $pid's network namespace"
+      return 1
+    fi
+  fi
+
+  # --root & --wd: the sandbox's root & working directory, taken from the
+  # process (a --wd=PATH would be opened outside the sandbox's root, so getcwd
+  # fails & claude says its directory no longer exists). nsenter has full
+  # capabilities in the sandbox's user namespace, but they're dropped at exec
+  # since we're not uid 0 there; setpriv adds no-new-privs, which bwrap sets.
+  "${hop[@]}" nsenter --target "$pid" --user "${own[@]}" \
+    --preserve-credentials --root --wd -- \
+    setpriv --no-new-privs -- \
+    env -i "${env_vars[@]}" "${cmd[@]}"
+}
+
+# with a sandbox of the agent running, joins it when it was started with the
+# same options (fingerprint) or refuses; otherwise takes the lock that marks
+# one as running. sets reply=(start FD), keeping FD open (close it once the
+# sandbox exits), or reply=(done RC) after joining or refusing.
+# args: <marker> <agent> <lock> <fingerprint> command...
+_agent_sandboxed_autojoin() {
+  emulate -L zsh
+  zmodload -F zsh/system b:zsystem
+  local marker="$1" agent="$2" lock="$3" fp="$4" label="$2-sandboxed"
+  local fd line pid running
+  local -i i
+  local -a sandboxes environ
+  shift 4
+  reply=()
+
+  : >> "$lock" # zsystem flock doesn't create it
+  if zsystem flock -t 0 -f fd "$lock" 2>/dev/null; then
+    reply=(start "$fd")
+    return
+  fi
+
+  # one is running (or still starting): wait for it to show up
+  for (( i = 0; i < 50; i++ )); do
+    sandboxes=("${(@f)$(_agent_sandboxed_sandboxes "$marker")}")
+    sandboxes=(${sandboxes:#})
+    (( $#sandboxes )) && break
+    sleep 0.1
+  done
+  for line in "${sandboxes[@]}"; do
+    pid="${line%% *}"
+    environ=("${(@0)$(</proc/$pid/environ)}")
+    running="${${(@M)environ:#${marker}_CONFIG=*}#*=}"
+    if [[ "$running" == "$fp" ]]; then
+      print -u2 "$label: joining the running sandbox ($line)"
+      _agent_sandboxed_join "$marker" "$agent" "$pid" -- "$@"
+      reply=(done $?)
+      return
+    fi
+  done
+
+  if (( $#sandboxes )); then
+    print -u2 "$label: a sandbox started with other options is running:"
+    print -u2 -l -- "  ${^sandboxes[@]}"
+  else
+    print -u2 "$label: $lock is locked, but no sandbox is running"
+  fi
+  print -u2 "$agent's background sessions break with two sandboxes, so this won't start another. exit that one first, or use the same options to join it."
+  reply=(done 1)
 }
 
 # claude's background-session supervisor starts inside each sandbox (it can't
