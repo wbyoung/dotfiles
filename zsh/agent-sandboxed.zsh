@@ -461,11 +461,13 @@ EOF
     args+=(--setenv "${marker}_CONFIG" "$fp")
   fi
 
-  # the agent gets its sandbox-only permissions (i.e. gh with the limited token)
-  if [[ "$1" == "$agent" && -f "$settings" ]]; then
+  # the agent gets its sandbox-only permissions (i.e. gh with the limited
+  # token). opencode's come through the environment, so any opencode run in
+  # the sandbox (i.e. from `-- sh` or a join) gets them too
+  if [[ -f "$settings" ]]; then
     args+=(--ro-bind "$settings" "$settings")
     case "$agent" in
-      claude) set -- "$agent" --settings "$settings" "${@:2}" ;;
+      claude) [[ "$1" == claude ]] && set -- claude --settings "$settings" "${@:2}" ;;
       opencode) args+=(--setenv OPENCODE_CONFIG "$settings") ;;
     esac
   fi
