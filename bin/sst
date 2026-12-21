@@ -30,6 +30,23 @@ sst-main() {
 
   local uuid
   local label
+  local title="${OPTIONS["icon"]:+${OPTIONS["icon"]} }${OPTIONS["title"]}"
+
+  # in tmux (i.e. over ssh/mosh), a new window rather than a terminal tab. only
+  # its tab's active style changes, not the whole color scheme, so it doesn't
+  # fight a tmux theme. naming the window turns off automatic-rename for it.
+  if [ -n "${TMUX:-}" ]; then
+    local window
+    window=$(tmux new-window -P -F '#{window_id}' \
+      -n "$title" \
+      -e "SST_MODE=${OPTIONS["mode"]}" \
+      -- "$SHELL" -i)
+    if [ -n "${OPTIONS["tab-color"]:-}" ]; then
+      tmux set-option -w -t "$window" window-status-current-style \
+        "fg=white,bold,bg=${OPTIONS["tab-color"]}"
+    fi
+    return 0
+  fi
 
   while IFS= read -r uuid; do
     uuid="${uuid%/}"
@@ -39,7 +56,7 @@ sst-main() {
 
     if [[ "$label" =~ ${OPTIONS["profile"]} ]]; then
       ptyxis \
-        "--title=${OPTIONS["title"]}" \
+        "--title=${title}" \
         "--tab-with-profile=${uuid}" \
         -- $SHELL -c 'SST_MODE="'"${OPTIONS["mode"]}"'" exec $SHELL -i'
       return 0
@@ -71,6 +88,14 @@ parse-options() {
         OPTIONS["title"]="$2"
         shift 2
         ;;
+      -i|--icon)
+        OPTIONS["icon"]="$2"
+        shift 2
+        ;;
+      -c|--tab-color)
+        OPTIONS["tab-color"]="$2"
+        shift 2
+        ;;
       -h|--help)
         usage
         exit 0
@@ -97,15 +122,19 @@ trim-single-quotes() {
 usage() {
   cat <<EOF
 Start a special shell environment in a new tab with a different profile; a
-special shell tab (sst).
+special shell tab (sst). In tmux, it's a new window instead, with only its
+tab colored (the profile's colors don't apply).
 
 Options:
-    -m,-mode     The value for the SST_MODE environment variable.
-    -p,-profile  The profile label to select (regex).
-    -t,-title    The title for the tab.
+    -m,--mode       The value for the SST_MODE environment variable.
+    -p,--profile    The profile label to select (regex).
+    -t,--title      The title for the tab.
+    -i,--icon       An emoji (or text) to prefix the title with.
+    -c,--tab-color  The tmux color for the tab while it's active (i.e. red or
+                    colour208).
 
 Usage:
-    prepare-container-images [options]
+    sst [options]
 EOF
 }
 
