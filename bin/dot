@@ -124,7 +124,7 @@ pull-repo() {
 
 install-zsh-config() {
   log-info "[zsh]"
-  install-dotfiles "." "zshrc"
+  install-dotfiles "." "zshrc" "zshenv"
 }
 
 install-vim-config() {

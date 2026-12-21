@@ -1,0 +1,76 @@
+#!/bin/sh
+#
+# tmux-keep-awake: keep the computer from sleeping while a tmux client is
+# attached to a session whose name matches the @keep-awake-sessions option (a
+# shell pattern; default: phone), i.e. the session a phone attaches to over
+# mosh. GNOME suspends on keyboard & mouse idleness only, so a remote session
+# (i.e. after a wake-on-lan) doesn't keep the computer up on its own.
+#
+# run by the hooks in tmux.conf whenever clients attach, detach or switch
+# sessions; it holds a systemd-inhibit lock while such a session is attached &
+# releases it once none is. hooks don't run when the tmux server exits (i.e.
+# with its last session), so the lock also rechecks every
+# KEEP_AWAKE_INTERVAL seconds (default: 30) & ends itself once tmux is gone or
+# nothing matches. does nothing without systemd-inhibit (i.e. macOS).
+#
+# a mosh session outlives the phone dropping off the network (keeping its
+# client attached), so MOSH_SERVER_NETWORK_TMOUT (in zshenv) ends abandoned
+# ones & with them the lock.
+
+command -v systemd-inhibit >/dev/null 2>&1 || exit 0
+
+pattern=$(tmux show-options -gqv @keep-awake-sessions 2>/dev/null)
+pattern=${pattern:-phone}
+
+# whether a client is attached to a matching session (no: without tmux)
+wanted() {
+  tmux list-clients -F '#{session_name}' 2>/dev/null |
+    while IFS= read -r session; do
+      # shellcheck disable=SC2254 # the pattern is meant to match
+      case "$session" in
+        $pattern) echo yes; break ;;
+      esac
+    done
+}
+
+# what the lock runs: until nothing matches (or tmux is gone)
+if [ "$1" = --watch ]; then
+  while [ -n "$(wanted)" ]; do
+    sleep "${KEEP_AWAKE_INTERVAL:-30}"
+  done
+  exit 0
+fi
+
+# a tmux server started over ssh may have no XDG_RUNTIME_DIR
+dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+[ -d "$dir" ] && [ -w "$dir" ] || dir=/tmp
+pidfile="$dir/tmux-keep-awake.pid"
+
+# hooks can fire together (i.e. a detach & an attach); one at a time
+exec 9>"$dir/tmux-keep-awake.lock"
+flock 9
+
+pid=$(cat "$pidfile" 2>/dev/null)
+held=
+[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && held=yes
+
+if [ -n "$(wanted)" ]; then
+  [ -n "$held" ] && exit 0
+  # its own process group (setsid doesn't fork here, so $! is that group), so
+  # stopping it also stops the watch
+  setsid systemd-inhibit --what=sleep:idle --who=tmux-keep-awake \
+    --why="tmux session matching '$pattern' attached" \
+    "$0" --watch </dev/null >/dev/null 2>&1 9>&- &
+  echo $! >"$pidfile"
+  # it fails right away when not allowed (i.e. polkit outside a login session;
+  # see fedora/setup), so say so rather than failing silently
+  sleep 1
+  if ! kill -0 "$!" 2>/dev/null; then
+    rm -f "$pidfile"
+    tmux display-message -d 10000 \
+      "tmux-keep-awake: systemd-inhibit couldn't take a sleep lock (polkit?)"
+  fi
+elif [ -n "$held" ]; then
+  kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null
+  rm -f "$pidfile"
+fi

@@ -199,6 +199,20 @@ install-tailscale() {
   fi
 
   sudo --assumeyes --quiet install 2> mosh
+
+  # bin/tmux-keep-awake takes a sleep lock from tmux servers started over
+  # tailscale ssh. those aren't in a login session, where polkit asks for an
+  # admin password instead, so let this user take sleep & idle locks from
+  # anywhere (the worst a stray process can do is keep the computer awake)
+  sudo tee "/etc/polkit-1/rules.d/50-inhibit-sleep-${USER}.rules" > /dev/null <<EOF
+polkit.addRule(function (action, subject) {
+  if ((action.id == "org.freedesktop.login1.inhibit-block-sleep" ||
+       action.id == "org.freedesktop.login1.inhibit-block-idle") &&
+      subject.user == "${USER}") {
+    return polkit.Result.YES;
+  }
+});
+EOF
   sudo firewall-cmd --permanent --add-service=mdns
   sudo firewall-cmd --permanent --zone=trusted --add-interface=tailscale0
   sudo firewall-cmd --reload
