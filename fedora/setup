@@ -189,7 +189,7 @@ install-vivaldi() {
 install-tailscale() {
   sudo dnf config-manager addrepo 2> /dev/null \
     --from-repofile=https://pkgs.tailscale.com/stable/fedora/tailscale.repo
-  sudo --assumeyes --quiet install 2> tailscale
+  sudo dnf --assumeyes --quiet install 2> /dev/null tailscale
   sudo systemctl enable --now tailscaled
   sudo tailscale set --operator=$USER
   sudo tailscale set --ssh
@@ -198,7 +198,7 @@ install-tailscale() {
     log-detail "    tailscale up --ssh --qr"
   fi
 
-  sudo --assumeyes --quiet install 2> mosh
+  sudo dnf --assumeyes --quiet install 2> /dev/null mosh
 
   # bin/tmux-keep-awake takes a sleep lock from tmux servers started over
   # tailscale ssh. those aren't in a login session, where polkit asks for an
