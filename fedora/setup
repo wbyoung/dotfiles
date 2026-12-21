@@ -31,6 +31,7 @@ install-packages() {
 
   run-cmd install-zsh
   run-cmd install-gnome-extensions
+  run-cmd install-apps
   run-cmd install-brave
   run-cmd install-vivaldi
   run-cmd install-devtools
@@ -162,6 +163,12 @@ reorder-gnome-extensions() {
   for extension in "$@"; do
     gnome-extensions enable "${extension}"
   done
+}
+
+install-apps() {
+  flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flathub.flatpakrepo
+  flatpak install --user --assumeyes flathub io.github.nozwock.Packet
+  flatpak override --user io.github.nozwock.Packet --filesystem="$HOME/Desktop"
 }
 
 install-brave() {
